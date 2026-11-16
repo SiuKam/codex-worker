@@ -123,6 +123,20 @@ class WrapperTest(unittest.TestCase):
         _, m = self.meta(r.stdout)
         self.assertEqual(m["fast_mode"], "off (service_tier=default)")
 
+    def test_sandbox_switch(self):
+        r = self.run_wrapper("--name", "t3s", "--effort", "low")
+        _, m = self.meta(r.stdout)
+        self.assertEqual(m["sandbox"], "workspace-write")
+        self.assertFalse(m["network"])
+        r = self.run_wrapper("--name", "t3t", "--effort", "low", "--sandbox", "danger-full-access")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        _, m = self.meta(r.stdout)
+        self.assertEqual(m["sandbox"], "danger-full-access")
+        self.assertEqual(m["network"], "unrestricted (danger-full-access)")
+        self.assertIn('sandbox_mode=danger-full-access' if IS_WIN else 'sandbox_mode="danger-full-access"', m["command"])
+        r = self.run_wrapper("--name", "t3u", "--effort", "low", "--sandbox", "read-only")
+        self.assertEqual(r.returncode, 2)
+
     def test_resume(self):
         r = self.run_wrapper("--name", "t4", "--effort", "medium", "--resume", "abc-123")
         self.assertEqual(r.returncode, 0, r.stderr)

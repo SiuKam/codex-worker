@@ -295,6 +295,8 @@ def main():
                     help="let Codex use the user's browser via the Codex Chrome extension; prepends browser_preflight.md")
     ap.add_argument("--approvals", choices=["auto", "never"],
                     help="auto: Auto-review approves or denies sandbox escalations; never: they fail (default: config approvals)")
+    ap.add_argument("--sandbox", default="workspace-write", choices=["workspace-write", "danger-full-access"],
+                    help="Codex sandbox mode; danger-full-access also lifts the network restriction")
     ap.add_argument("--fast", dest="fast", action="store_true", default=None)
     ap.add_argument("--no-fast", dest="fast", action="store_false")
     ap.add_argument("--auth", choices=["login", "api"],
@@ -444,7 +446,7 @@ def main():
         cmd = [codex, "exec"] + (["resume"] if resume else []) + [
             "-m", model,
             "-c", f'model_reasoning_effort={quote}{a.effort}{quote}',
-            "-c", f'sandbox_mode={quote}workspace-write{quote}',
+            "-c", f'sandbox_mode={quote}{a.sandbox}{quote}',
             "-c", f'approval_policy={quote}{"on-request" if approvals == "auto" else "never"}{quote}',
         ] + (["-c", f'approvals_reviewer={quote}auto_review{quote}'] if approvals == "auto" else []) + [
             "-c", f'service_tier={quote}{"priority" if fast else "default"}{quote}',
@@ -482,10 +484,10 @@ def main():
             "name": a.name, "run_dir": run_dir, "cwd": root,
             "start_utc": start, "end_utc": end,
             "codex_bin": codex, "codex_version": version, "model": model,
-            "reasoning_effort": a.effort, "sandbox": "workspace-write",
+            "reasoning_effort": a.effort, "sandbox": a.sandbox,
             "approval_policy": "on-request" if approvals == "auto" else "never",
             "approvals_reviewer": "auto_review" if approvals == "auto" else None,
-            "network": a.network,
+            "network": a.network if a.sandbox == "workspace-write" else "unrestricted (danger-full-access)",
             "extra_preambles": a.extras,
             "browser_mode": a.browser,
             "browser_evidence": browser if a.browser or browser["cua_repl_calls"] or browser["runtime_setups"] else None,
