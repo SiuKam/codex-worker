@@ -35,7 +35,7 @@ IS_WIN = os.name == "nt"
 
 DEFAULTS = {
     # models the wrapper will accept; the first one is the default
-    "allowed_models": ["gpt-6.1-sol", "gpt-6-astra"],
+    "allowed_models": ["gpt-6.2-sol", "gpt-6.2-astra"],
     "max_concurrent": 8,
     # Fast = Codex "priority" service tier; off unless --fast (or this is true)
     "fast_default": False,

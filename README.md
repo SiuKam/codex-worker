@@ -56,7 +56,7 @@ python codex_task.py --name <slug> --effort <low|medium|high|xhigh>
 
 ```json
 {
-  "allowed_models": ["gpt-6.1-sol", "gpt-6-astra"],
+  "allowed_models": ["gpt-6.2-sol", "gpt-6.2-astra"],
   "max_concurrent": 8,
   "fast_default": false,
   "allow_fast": true,

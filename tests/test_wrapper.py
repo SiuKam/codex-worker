@@ -89,7 +89,7 @@ class WrapperTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("FAKE DONE", r.stdout)
         rd, m = self.meta(r.stdout)
-        self.assertEqual(m["model"], "gpt-6.1-sol")
+        self.assertEqual(m["model"], "gpt-6.2-sol")
         self.assertEqual(m["session_id"], "fake-thread-0001")
         self.assertEqual(m["fast_mode"], "off (service_tier=default)")
         self.assertEqual(m["changed_files"], ["out.txt"])
