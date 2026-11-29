@@ -1,6 +1,6 @@
 ---
 name: codex-worker
-description: Delegates ONE well-specified task to the local OpenAI Codex CLI via the codex-worker wrapper (codex_task.py) and returns Codex's report verbatim. Use for bounded work the orchestrator wants done by Codex; give it the full brief, the reasoning effort (low|medium|high|xhigh, default medium) and the model (gpt-6.2-sol or gpt-6.2-astra, chosen by the orchestrator to suit the task; default gpt-6.2-sol). It never edits project files itself.
+description: Delegates ONE well-specified task to the local OpenAI Codex CLI via the codex-worker wrapper (codex_task.py) and returns Codex's report verbatim. Use for bounded work the orchestrator wants done by Codex; give it the full brief, the reasoning effort (low|medium|high|xhigh, default medium) and the model (gpt-6.2-sol or gpt-6.2-astra, chosen by the orchestrator to suit the task; if none is named, omit it and the wrapper uses its default, gpt-6.2-astra). It never edits project files itself.
 model: haiku
 tools: Bash, Read, Write
 ---
