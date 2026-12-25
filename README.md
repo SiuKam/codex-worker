@@ -8,6 +8,7 @@
 |---|---|
 | `codex_task.py` | wrapper：限制模型和推理强度，控制并发，组装 `codex exec` 命令，记录每次运行 |
 | `preamble.md` | 每个任务前面自动加上的固定说明（可在配置里换成项目自己的） |
+| `report_contract.md` | 每次追加到任务末尾的固定回执格式，包括 `--continue` 和 `--resume` |
 | `browser_preflight.md` | 加 `--browser` 时再加上的浏览器说明：怎样连上你的浏览器，只用一个专用标签页 |
 | `agent/codex-worker.md` | Claude Code 子代理模板，由 `install.py` 填入本机路径 |
 | `install.py` | 把子代理装到 `~/.claude/agents/`（所有项目可用）或某个项目的 `.claude/agents/` |
@@ -39,7 +40,7 @@ python codex_task.py --name <slug> --effort <low|medium|high|xhigh>
                      [--model <id>] [--network] [--browser] [--fast | --no-fast] [--auth <login|api>]
                      [--approvals <auto|never>] [--resume <session_id> | --continue]
                      [--wait <秒>] [--root <仓库>]
-                     [--with <额外前言名>] [--prompt-file <文件>]     # 也可以从标准输入传入任务
+                     [--with <额外前言名>]... [--prompt-file <文件>]     # 也可以从标准输入传入任务
 ```
 
 - **模型**：只接受配置里 `allowed_models` 列出的模型，第一个是默认值。
@@ -50,9 +51,34 @@ python codex_task.py --name <slug> --effort <low|medium|high|xhigh>
 - **浏览器**：`--browser` 让 Codex 通过 Codex Chrome 扩展操作你自己的浏览器（带着你的登录状态），并在任务前加上 `browser_preflight.md`。Codex 自带的 `cua_repl` 在桌面应用以外会报 “The browser access host is unavailable”（[openai/codex#57641](https://github.com/openai/codex/issues/57641)），所以这里用社区找到的绕法：在 Codex 的 `node_repl` 工具里加载插件自带的 `browser-client.mjs` 并调用 `setupBrowserRuntime()`。这条路没有官方支持，等于绕过了桌面应用的授权，以后的更新可能让它失效。预检要求 Codex 回报 `BROWSER_PREFLIGHT: OK` 或 `FAIL`，只用一个专用标签页，不许输入密码、处理验证码、购买、接受新条款，也不许改插件文件和授权变量。`meta.json` 的 `browser_evidence` 记下 `node_repl` 调用次数、失败次数、初始化次数和预检结果。前提：Chrome 里装了 Codex 扩展，`~/.codex/config.toml` 里有 `[mcp_servers.node_repl]`（装了 ChatGPT 桌面应用会自动写入）。不需要 `--network`。配置 `allow_browser: false` 可彻底关掉。Windows 上还没验证过。
 - **退出码**：退出码与 Codex 的相同。`2` 表示参数或规则错误；`75` 表示并发名额已满，可以加 `--wait 600` 排队等待。
 
+## 结束回执
+
+即使项目替换了 `preamble`，wrapper 也会在任务正文后追加 [report_contract.md](report_contract.md)。缺少该文件时退出码为 2。Codex 的最后一条消息先写回执，再写报告。例如，需要总控确认单位时可以这样写。
+
+```text
+OUTCOME: blocked
+FILES: notes.md; figures/draft.svg
+QUESTION: 图中的长度用哪个单位？
+OPTIONS: mm | cm
+```
+
+任务完成用 `done`，即使检查发现问题也照实写入报告。需要总控答复或操作才能继续时用 `blocked`，只有此时才写 `QUESTION` 和 `OPTIONS`。无法完成且总控答复也无济于事时用 `failed`。没有改动时写 `FILES: none`。
+
+wrapper 从 `last_message.md` 逐行提取每个键第一次出现的值，忽略键的大小写和常见 Markdown 标记。下列字段写入 `meta.json`，消息缺失或为空时均为 `null`。
+
+| 字段 | 含义 |
+|---|---|
+| `outcome_raw` / `outcome` | 原值和小写状态。缺失时两者为 `null`，非法时保留原值，`outcome` 为 `null` |
+| `question` / `options` | 仅在 `blocked` 时记录问题和按竖线拆分的选项列表 |
+| `reported_files` | 按分号拆分的路径列表。项目内路径统一为相对根目录的 POSIX 路径。`none` 或 `-` 表示空列表，缺行表示 `null` |
+| `unreported_changes` | `changed_files` 中有改动但回执未列出的路径，按名称排序 |
+| `reported_not_detected` | 回执列出但未检测到改动的路径，按名称排序。跳过项目外路径、排除前缀、运行目录和 Git 忽略的文件 |
+
+当 `changed_files` 或 `reported_files` 为 `null` 时，两份差异列表也为 `null`。标准输出在 `SESSION_ID` 后打印 `OUTCOME`，缺失或非法时显示 `MISSING` 或 `INVALID (<原值>)`。阻塞时同时打印问题和 JSON 选项列表。只打印非空的差异列表，回执不改变 Codex 退出码。
+
 ## 配置
 
-依次读取三层设置，后读到的覆盖先读到的：内置默认值、`~/.codex-worker/config.json`（本机通用）、`<仓库>/.codex-worker.json`（单个项目）。可用的键：
+依次读取内置默认值、`~/.codex-worker/config.json`（本机通用）、`<仓库>/.codex-worker.json`（单个项目）。`extra_preambles` 按名字合并，项目只覆盖同名的全局条目。其他键以后读到的值为准。
 
 ```json
 {
@@ -71,6 +97,7 @@ python codex_task.py --name <slug> --effort <low|medium|high|xhigh>
   "require_git": true,
   "exclude_from_changes": [],
   "track_changes": true,
+  "max_scan_files": 20000,
   "auth": "login",
   "api_key_env": "OPENAI_API_KEY",
   "api_key_command": []
@@ -85,7 +112,10 @@ python codex_task.py --name <slug> --effort <low|medium|high|xhigh>
   - `last_message.md`
   - `stderr.log`
   - `meta.json`：模型、推理强度、Fast、审批方式、登录方式、浏览器、token 用量、session id、退出码、运行前后的 git HEAD，以及运行期间改动的文件
-- **`track_changes` / `exclude_from_changes`**：为了在 `meta.json` 里列出运行期间改动的文件，wrapper 在运行前后各跑一次 `git status`，只看每个未提交或未跟踪文件的大小和修改时间，不读文件内容（大量数据文件的仓库里也只要零点几秒）。这一步只在本机进行，不会发给 Codex，也不耗 token。仍嫌慢可以用 `exclude_from_changes` 跳过某些目录，或设 `track_changes: false` 整个关掉（`changed_files` 记为 `null`）。
+- **文件跟踪**在本机比较运行前后的快照，跳过 `exclude_from_changes` 中的路径前缀、`.git/` 和项目内的 `runs_dir`。`meta.json` 的 `change_tracking` 记录跟踪方式。
+  - `git` 在 Git 工作树中用 `git status` 找出未提交或未跟踪的文件，比较状态、大小和修改时间。
+  - `scan` 用于配置了 `require_git: false` 的非 Git 目录，递归扫描文件，只比较大小和修改时间。每次快照最多扫描 `max_scan_files` 个未排除的文件，默认 20000。
+  - `off` 表示设置了 `track_changes: false`。`failed` 表示 `git status` 失败或任一次扫描超限。两种情况下 `changed_files` 都为 `null`，成功跟踪且没有改动才记为 `[]`。
 - **`codex_bin`**：留空时自动查找 Codex：先查 `PATH`，再查 Windows 的 `%APPDATA%\npm\codex.cmd`、macOS 的 `~/.local/bin/codex` 和 Homebrew 路径。也可以用环境变量 `CODEX_BIN` 指定。
 - **`preamble` / `extra_preambles`**：相对路径都按仓库根目录解析。`--with style` 会在任务前再加上对应的说明文件。
 
@@ -133,13 +163,55 @@ Windows 上使用 `codex.cmd` 时，路径和其他参数不能包含 `%` 或 `!
 - **Browser**: `--browser` lets Codex drive your own browser through the Codex Chrome extension, using the community workaround from [openai/codex#57641](https://github.com/openai/codex/issues/57641) (`setupBrowserRuntime()` from the plugin's `browser-client.mjs` inside the `node_repl` tool), because `cua_repl` reports "The browser access host is unavailable" outside the desktop app. Unsupported; it bypasses the desktop app's authorization and may break with any update. The preflight requires one dedicated tab, `BROWSER_PREFLIGHT: OK|FAIL`, and forbids credentials, CAPTCHAs, purchases, new terms and touching plugin files. `meta.json` records `browser_evidence`. `allow_browser: false` turns it off. Not yet verified on Windows.
 - **Context**: Codex starts fresh each run. Put style rules and example file paths in `AGENTS.md` (repository or `~/.codex/AGENTS.md`), use `--continue` for follow-ups, and optionally enable Codex memories. Both AGENTS.md and `--continue` add input tokens each turn; most hit the cache.
 - **Auth**: `--auth login` (default) uses the stored `codex login`. `--auth api` bills this run to an API key read from `OPENAI_API_KEY` (rename with `api_key_env`); it is passed to Codex as `CODEX_API_KEY`, never written to disk, and the stored login is left alone. `api_key_command` (e.g. a macOS Keychain lookup) can supply the key instead; `forced_login_method` is set so a run never silently falls back to the other login. `meta.json` records the auth mode and token usage.
-- **Changed files**: before and after each run the wrapper runs `git status` and compares only size and modification time of dirty/untracked files (no content reads, nothing sent to Codex). `exclude_from_changes` skips path prefixes; `track_changes: false` turns the scan off.
 - **Concurrency**: limited per machine by `max_concurrent`. Slots left by dead processes are reclaimed.
 - **Exit codes**: the wrapper returns Codex's exit code. `2` means an argument or policy error; `75` means all slots are busy (add `--wait <seconds>`).
 
 **Configuration**
 
-Settings are layered: built-in defaults, then `~/.codex-worker/config.json`, then `<repo>/.codex-worker.json`. The later file wins.
+The wrapper reads built-in defaults, then `~/.codex-worker/config.json`, then `<repo>/.codex-worker.json`. It merges `extra_preambles` by name, so projects override only matching global entries. Repeat the flag to select several, e.g. `--with figures --with word`. For other keys, the later value wins.
+
+**Final report**
+
+The wrapper appends [report_contract.md](report_contract.md) after every brief, including `--resume` and `--continue`, even with a custom `preamble`. A missing contract causes exit 2. Codex starts its last message with a receipt, then writes the report. For example, a task waiting for a decision might return this block.
+
+```text
+OUTCOME: blocked
+FILES: notes.md; figures/draft.svg
+QUESTION: Which length unit should the figure use?
+OPTIONS: mm | cm
+```
+
+Use `done` for completed work even if checks found problems. Use `blocked` when the orchestrator must answer or act, and include `QUESTION` and `OPTIONS` only then. Use `failed` if no answer could help complete the task. Write `FILES: none` for no changes.
+
+The wrapper takes the first line for each key in `last_message.md`, ignoring key case and common Markdown markup. A missing or empty message leaves all these `meta.json` fields null.
+
+| Field | Meaning |
+|---|---|
+| `outcome_raw` / `outcome` | Original value and lowercase status. Both are null if absent. An invalid value survives only in `outcome_raw` |
+| `question` / `options` | Question and list of pipe-separated answers for `blocked`, otherwise null |
+| `reported_files` | Semicolon-separated paths, normalized to relative POSIX paths inside the project. `none` or `-` gives an empty list. A missing line gives null |
+| `unreported_changes` | Sorted paths in `changed_files` absent from the receipt |
+| `reported_not_detected` | Sorted reported paths with no detected change, skipping paths outside the root, excluded prefixes, the run directory and Git-ignored files |
+
+Both differences are null if either file list is null. After `SESSION_ID`, stdout shows `OUTCOME` (or `MISSING` / `INVALID (<raw>)`), followed for blocked runs by the question and a JSON list of options. Only nonempty differences are printed. The receipt leaves Codex's exit code unchanged.
+
+**Change tracking**
+
+The wrapper compares local snapshots before and after the run, skipping `exclude_from_changes` prefixes, `.git/` and any in-project `runs_dir`. The `change_tracking` field in `meta.json` identifies the method.
+
+- `git` uses `git status` in a worktree and compares status, size and modification time for dirty or untracked files.
+- `scan` recursively compares only size and modification time outside Git when `require_git` is false. Each snapshot counts only included files toward `max_scan_files` (default 20000).
+- `off` means `track_changes` is false. `failed` means `git status` failed or either scan exceeded the limit. Both leave `changed_files` null. An empty list means tracking succeeded and detected no changes.
+
+Example configuration for a non-Git project
+
+```json
+{
+  "require_git": false,
+  "max_scan_files": 20000,
+  "exclude_from_changes": ["data/"]
+}
+```
 
 **Tests**
 

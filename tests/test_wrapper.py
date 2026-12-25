@@ -4,6 +4,7 @@ Run:  python -m unittest discover -s tests -v     (from the project folder)
 """
 import json
 import os
+from pathlib import Path
 import shutil
 import subprocess
 import sys
@@ -66,12 +67,12 @@ class WrapperTest(unittest.TestCase):
         with open(os.path.join(self.home, ".codex-worker", "config.json"), "w") as f:
             json.dump(cfg, f)
 
-    def run_wrapper(self, *args, prompt="do the thing", env=None, background=False):
+    def run_wrapper(self, *args, prompt="do the thing", env=None, background=False, wrapper=WRAPPER):
         e = dict(os.environ, HOME=self.home, USERPROFILE=self.home)
-        for k in ("CODEX_BIN", "CODEX_API_KEY", "OPENAI_API_KEY"):
+        for k in ("CODEX_BIN", "CODEX_API_KEY", "OPENAI_API_KEY", "FAKE_LAST", "FAKE_NO_LAST"):
             e.pop(k, None)
         e.update(env or {})
-        cmd = [sys.executable, WRAPPER, *args]
+        cmd = [sys.executable, wrapper, *args]
         if background:
             p = subprocess.Popen(cmd, cwd=self.repo, env=e, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             p.stdin.write(prompt)
@@ -97,9 +98,156 @@ class WrapperTest(unittest.TestCase):
         with open(os.path.join(rd, "prompt.md"), encoding="utf-8") as f:
             p = f.read()
         self.assertIn("ASSIGNED TASK BELOW", p)
-        self.assertTrue(p.rstrip().endswith("WRITE_FILE=out.txt"))
+        contract = Path(WRAPPER).with_name("report_contract.md").read_text(encoding="utf-8")
+        self.assertTrue(p.endswith("hello WRITE_FILE=out.txt\n\n" + contract))
+        self.assertIsNone(m["outcome"])
+        self.assertIsNone(m["outcome_raw"])
+        self.assertIsNone(m["reported_files"])
+        self.assertIsNone(m["unreported_changes"])
+        self.assertIsNone(m["reported_not_detected"])
+        self.assertIn("OUTCOME: MISSING\n", r.stdout)
         self.assertTrue(os.path.realpath(rd).startswith(os.path.join(os.path.realpath(self.repo), ".codex_runs")))
         self.assertEqual(os.listdir(os.path.join(self.tmp, "locks")), [])
+
+    def test_done(self):
+        r = self.run_wrapper("--name", "done", "--effort", "low", prompt="WRITE_FILE=out.txt",
+                             env={"FAKE_LAST": "OUTCOME: done\nFILES: `./out.txt`\nQUESTION: ignore\nOPTIONS: a | b"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        _, m = self.meta(r.stdout)
+        self.assertEqual(m["outcome"], "done")
+        self.assertIsNone(m["question"])
+        self.assertIsNone(m["options"])
+        self.assertEqual(m["change_tracking"], "git")
+        self.assertEqual(m["reported_files"], ["out.txt"])
+        self.assertEqual(m["unreported_changes"], [])
+        self.assertEqual(m["reported_not_detected"], [])
+        self.assertIn("SESSION_ID: fake-thread-0001\nOUTCOME: done\n----- LAST MESSAGE", r.stdout)
+
+    def test_blocked(self):
+        message = ("- **Outcome:** BlOcKeD\n* `Files`: NONE\n1. **QUESTION**: Which unit?\n"
+                   "`OPTIONS: mm | cm| m`\n\nOUTCOME: done\nFILES: other\nQUESTION: other\nOPTIONS: other")
+        r = self.run_wrapper("--name", "blocked", "--effort", "low", env={"FAKE_LAST": message})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        _, m = self.meta(r.stdout)
+        self.assertEqual(m["outcome"], "blocked")
+        self.assertEqual(m["outcome_raw"], "BlOcKeD")
+        self.assertEqual(m["question"], "Which unit?")
+        self.assertEqual(m["options"], ["mm", "cm", "m"])
+        self.assertEqual(m["reported_files"], [])
+        self.assertIn('OUTCOME: blocked\nQUESTION: Which unit?\nOPTIONS: ["mm", "cm", "m"]\n', r.stdout)
+
+    def test_invalid_outcome(self):
+        r = self.run_wrapper("--name", "invalid", "--effort", "low",
+                             env={"FAKE_LAST": "OUTCOME: Maybe Later\nOUTCOME: done"})
+        _, m = self.meta(r.stdout)
+        self.assertIsNone(m["outcome"])
+        self.assertEqual(m["outcome_raw"], "Maybe Later")
+        self.assertIn("OUTCOME: INVALID (Maybe Later)\n", r.stdout)
+
+    def test_markdown_in_question(self):
+        message = "`OUTCOME`: blocked\n**FILES:** none\n- **Question**: **Which** version?\nOPTIONS: v1 | v2"
+        r = self.run_wrapper("--name", "markdown", "--effort", "low", env={"FAKE_LAST": message})
+        _, m = self.meta(r.stdout)
+        self.assertEqual(m["question"], "**Which** version?")
+        self.assertEqual(m["reported_files"], [])
+
+    def test_missing_or_empty_message(self):
+        for env in ({"FAKE_LAST": ""}, {"FAKE_NO_LAST": "1"}):
+            with self.subTest(env=env):
+                r = self.run_wrapper("--name", "absent", "--effort", "low", env=env)
+                _, m = self.meta(r.stdout)
+                for key in ("outcome", "outcome_raw", "question", "options", "reported_files",
+                            "unreported_changes", "reported_not_detected"):
+                    self.assertIsNone(m[key], key)
+                self.assertIn("OUTCOME: MISSING\n", r.stdout)
+
+    def test_unreported(self):
+        r = self.run_wrapper("--name", "unreported", "--effort", "low", prompt="WRITE_FILE=new.txt",
+                             env={"FAKE_LAST": "OUTCOME: failed\nFILES: -", "FAKE_RC": "4"})
+        self.assertEqual(r.returncode, 4)
+        _, m = self.meta(r.stdout)
+        self.assertEqual(m["outcome"], "failed")
+        self.assertEqual(m["unreported_changes"], ["new.txt"])
+        self.assertIn('UNREPORTED_CHANGES: ["new.txt"]\n', r.stdout)
+
+    def test_reported_not_detected(self):
+        self.config({"exclude_from_changes": ["data/"]})
+        root = Path(self.repo).resolve()
+        (root / ".gitignore").write_text("*.tmp\n", encoding="utf-8")
+        outside = root.parent / "outside"
+        message = (f'OUTCOME: done\nFILES: "{root / "z.txt"}"; `./a\\b.txt`; \'data/raw\'; '
+                   f'.codex_runs/log; ignored.tmp; {outside}; ../other')
+        r = self.run_wrapper("--name", "missing", "--effort", "low", env={"FAKE_LAST": message})
+        _, m = self.meta(r.stdout)
+        self.assertEqual(m["reported_files"], ["z.txt", "a/b.txt", "data/raw", ".codex_runs/log",
+                                              "ignored.tmp", outside.as_posix(), "../other"])
+        self.assertEqual(m["reported_not_detected"], ["a/b.txt", "z.txt"])
+        self.assertIn('REPORTED_NOT_DETECTED: ["a/b.txt", "z.txt"]\n', r.stdout)
+
+    def test_non_git_scan(self):
+        self.repo = os.path.join(self.tmp, "paper")
+        os.makedirs(self.repo)
+        self.config({"require_git": False, "runs_dir": "logs/runs", "max_scan_files": 1,
+                     "exclude_from_changes": ["cache/"]})
+        for folder in ("cache", "nested/.git"):
+            path = Path(self.repo, folder)
+            path.mkdir(parents=True)
+            (path / "ignored").touch()
+        r = self.run_wrapper("--name", "scan", "--effort", "low", prompt="WRITE_FILE=paper.md",
+                             env={"FAKE_LAST": "OUTCOME: done\nFILES: paper.md"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        _, m = self.meta(r.stdout)
+        self.assertEqual(m["change_tracking"], "scan")
+        self.assertEqual(m["changed_files"], ["paper.md"])
+        self.assertEqual(m["unreported_changes"], [])
+        self.assertEqual(m["reported_not_detected"], [])
+
+    def test_scan_limit(self):
+        self.repo = os.path.join(self.tmp, "paper")
+        os.makedirs(self.repo)
+        self.config({"require_git": False, "max_scan_files": 1})
+        Path(self.repo, "existing").touch()
+        r = self.run_wrapper("--name", "limit", "--effort", "low", prompt="WRITE_FILE=second",
+                             env={"FAKE_LAST": "OUTCOME: done\nFILES: second"})
+        _, m = self.meta(r.stdout)
+        self.assertEqual(m["change_tracking"], "failed")
+        self.assertIsNone(m["changed_files"])
+        self.assertIsNone(m["unreported_changes"])
+        self.assertIsNone(m["reported_not_detected"])
+
+    def test_git_status_failure(self):
+        # A corrupt alternate index breaks status while rev-parse still finds the worktree.
+        index = Path(self.tmp, "bad-index")
+        index.write_bytes(b"bad")
+        r = self.run_wrapper("--name", "index", "--effort", "low", env={"GIT_INDEX_FILE": str(index)})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        _, m = self.meta(r.stdout)
+        self.assertEqual(m["change_tracking"], "failed")
+        self.assertIsNone(m["changed_files"])
+
+    def test_project_preamble_and_merged_extras(self):
+        self.config({"extra_preambles": {"figures": "fig.md", "word": "old.md"}})
+        project = {"preamble": "custom.md", "extra_preambles": {"word": "new.md"}}
+        Path(self.repo, ".codex-worker.json").write_text(json.dumps(project), encoding="utf-8")
+        for name in ("custom.md", "fig.md", "new.md"):
+            Path(self.repo, name).write_text(name, encoding="utf-8")
+        for args in ((), ("--continue",), ("--resume", "abc")):
+            with self.subTest(args=args):
+                r = self.run_wrapper("--name", "extra", "--effort", "low", "--with", "figures",
+                                     "--with", "word", *args)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                rd, m = self.meta(r.stdout)
+                self.assertEqual(m["extra_preambles"], ["figures", "word"])
+                prompt = Path(rd, "prompt.md").read_text(encoding="utf-8")
+                self.assertTrue(prompt.startswith("custom.md\n\nfig.md\n\nnew.md\n\n"))
+                self.assertIn("do the thing\n\n--- REPORT FORMAT", prompt)
+
+    def test_missing_contract(self):
+        wrapper = shutil.copy(WRAPPER, self.tmp)
+        self.config({"preamble": str(Path(WRAPPER).with_name("preamble.md"))})
+        r = self.run_wrapper("--name", "contract", "--effort", "low", wrapper=wrapper)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("report_contract.md", r.stderr)
 
     def test_track_changes_off(self):
         self.config({"track_changes": False})
@@ -107,6 +255,7 @@ class WrapperTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         _, m = self.meta(r.stdout)
         self.assertIsNone(m["changed_files"])
+        self.assertEqual(m["change_tracking"], "off")
 
     def test_model_policy(self):
         r = self.run_wrapper("--name", "t2", "--effort", "low", "--model", "other-model")

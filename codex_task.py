@@ -18,7 +18,9 @@ Settings come from built-in defaults, then ~/.codex-worker/config.json, then
 import argparse
 import datetime
 import json
+import ntpath
 import os
+import posixpath
 import re
 import shutil
 import subprocess
@@ -53,7 +55,8 @@ DEFAULTS = {
     "lock_dir": "",                        # empty: ~/.codex-worker/locks (machine-wide slots)
     "require_git": True,
     "exclude_from_changes": [],            # extra path prefixes ignored in changed_files
-    "track_changes": True,                 # false: skip the before/after git status scan entirely
+    "track_changes": True,                 # false: skip both snapshots
+    "max_scan_files": 20000,               # non-git projects only
     # login: whatever `codex login` stored; api: pass the key from api_key_env to this run only
     "auth": "login",
     "api_key_env": "OPENAI_API_KEY",
@@ -74,21 +77,25 @@ def load_config(root):
         if os.path.isfile(p):
             try:
                 with open(p, encoding="utf-8") as f:
-                    cfg.update(json.load(f))
+                    layer = json.load(f)
+                if "extra_preambles" in layer:
+                    layer["extra_preambles"] = {**cfg["extra_preambles"], **layer["extra_preambles"]}
+                cfg.update(layer)
             except Exception as e:
                 die(f"Cannot read config {p}: {e}")
     return cfg
 
 
 def find_root(start):
+    """Return the physical project root and whether it is a Git worktree."""
     try:
         out = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=start,
                              capture_output=True, text=True)
         if out.returncode == 0 and out.stdout.strip():
-            return os.path.realpath(out.stdout.strip())
+            return os.path.realpath(out.stdout.strip()), True
     except FileNotFoundError:
         pass
-    return os.path.realpath(start)             # physical path: the Codex sandbox rejects symlinked writable roots
+    return os.path.realpath(start), False
 
 
 def find_codex(cfg):
@@ -184,17 +191,41 @@ def utcnow(fmt="%Y-%m-%dT%H:%M:%SZ"):
     return datetime.datetime.now(datetime.timezone.utc).strftime(fmt)
 
 
-# ---- dirty-state snapshot: path -> (status, size:mtime) for every dirty/untracked file ----
+# ---- change tracking ----
 # Only stat() each file: hashing would read every untracked file (gigabytes in data-heavy repos) twice per run.
 
-def snapshot(root, excludes):
+def file_stamp(path):
+    try:
+        s = os.stat(path)
+        return f"{s.st_size}:{s.st_mtime_ns}"
+    except OSError:
+        return "-"
+
+
+def scan_snapshot(root, excludes, cap):
+    snap = {}
+    for directory, dirs, files in os.walk(root):
+        rel = os.path.relpath(directory, root).replace("\\", "/")
+        prefix = "" if rel == "." else rel + "/"
+        dirs[:] = [d for d in dirs if d != ".git" and not (prefix + d + "/").startswith(excludes)]
+        for name in files:
+            path = prefix + name
+            if path.startswith(excludes):
+                continue
+            if len(snap) >= cap:
+                return None
+            snap[path] = file_stamp(os.path.join(directory, name))
+    return snap
+
+
+def git_snapshot(root, excludes):
     try:
         out = subprocess.run(["git", "status", "--porcelain", "-uall", "-z"], cwd=root,
                              capture_output=True, env=dict(os.environ, GIT_OPTIONAL_LOCKS="0"))
-    except FileNotFoundError:
-        return {}
+    except OSError:
+        return None
     if out.returncode != 0:
-        return {}
+        return None
     snap = {}
     parts = out.stdout.decode("utf-8", "replace").split("\0")
     i = 0
@@ -206,15 +237,88 @@ def snapshot(root, excludes):
         st, p = e[:2], e[3:]
         if st[0] in "RC":            # rename/copy: the source path follows; skip it
             i += 1
-        if any(p.replace("\\", "/").startswith(x) for x in excludes):
+        if p.replace("\\", "/").startswith(excludes):
             continue
-        try:
-            s = os.stat(os.path.join(root, p))
-            h = f"{s.st_size}:{s.st_mtime_ns}"
-        except OSError:
-            h = "-"
-        snap[p] = [st, h]
+        snap[p] = (st, file_stamp(os.path.join(root, p)))
     return snap
+
+
+# ---- final-message receipt ----
+
+REPORT_LINE = re.compile(
+    r"^\s*(?:(?:[-+*•]|\d+[.)])\s+)?([*`]*)(OUTCOME|FILES|QUESTION|OPTIONS)([*`]*)\s*:\s*(.*)$",
+    re.IGNORECASE,
+)
+
+
+def outside_root(path):
+    return path == ".." or path.startswith("../") or posixpath.isabs(path) or ntpath.isabs(path)
+
+
+def project_path(path, root):
+    path = path.replace("\\", "/")
+    if os.path.isabs(path):
+        try:
+            rel = os.path.relpath(path, root).replace("\\", "/")
+        except ValueError:  # different Windows drives
+            return path
+        return path if outside_root(rel) else rel
+    return posixpath.normpath(path) if path else ""
+
+
+def parse_report(text, root):
+    fields = {}
+    for line in text.splitlines():
+        match = REPORT_LINE.match(line)
+        if not match:
+            continue
+        wrapper, key, key_end, value = match.groups()
+        value = value.strip()
+        # Markdown may wrap the key, the key with its colon, or the entire line.
+        if wrapper and not key_end:
+            if value.startswith(wrapper):
+                value = value[len(wrapper):].strip()
+            elif value.endswith(wrapper):
+                value = value[:-len(wrapper)].strip()
+        fields.setdefault(key.lower(), value)
+
+    raw = fields.get("outcome")
+    outcome = (raw or "").strip("*`").lower()
+    if outcome not in ("done", "blocked", "failed"):
+        outcome = None
+    options = None
+    if outcome == "blocked" and "options" in fields:
+        options = [s.strip() for s in fields["options"].split("|") if s.strip()]
+    files = None
+    if "files" in fields:
+        paths = (s.strip().strip("`'\"") for s in fields["files"].split(";"))
+        files = [project_path(p, root) for p in paths if p]
+        if len(files) == 1 and files[0].lower() in ("none", "-"):
+            files = []
+    return {
+        "outcome": outcome, "outcome_raw": raw,
+        "question": fields.get("question") if outcome == "blocked" else None,
+        "options": options, "reported_files": files,
+    }
+
+
+def compare_files(root, changed, reported, excludes, in_git):
+    if changed is None or reported is None:
+        return None, None
+    changed, reported = set(changed), set(reported)
+    unreported = sorted(changed - reported)
+    missing = {p for p in reported - changed if not outside_root(p) and not p.startswith(excludes)}
+    if in_git and missing:
+        # Check all candidates at once. NUL delimiters keep spaces and quotes literal.
+        paths = "\0".join(sorted(missing)) + "\0"
+        try:
+            out = subprocess.run(["git", "check-ignore", "-z", "--stdin"], cwd=root,
+                                 input=paths.encode("utf-8"), capture_output=True)
+            if out.returncode == 0:
+                missing.difference_update(out.stdout.decode("utf-8", "replace").split("\0"))
+        except OSError:
+            pass
+    return unreported, sorted(missing)
 
 
 def git_head(root):
@@ -318,9 +422,9 @@ def main():
     if a.cont and a.resume:
         die("use either --resume <session_id> or --continue, not both")
 
-    root = find_root(a.root or os.getcwd())
+    root, in_git = find_root(a.root or os.getcwd())
     cfg = load_config(root)
-    if cfg["require_git"] and not os.path.isdir(os.path.join(root, ".git")) and git_head(root) == "none":
+    if cfg["require_git"] and not in_git:
         die(f"Not a git repository: {root} (set require_git false to allow)")
 
     allowed = cfg["allowed_models"]
@@ -364,6 +468,9 @@ def main():
         preamble = os.path.join(root, preamble)
     if not os.path.isfile(preamble):
         die(f"Missing preamble {preamble}")
+    contract = os.path.join(HERE, "report_contract.md")
+    if not os.path.isfile(contract):
+        die(f"Missing report contract {contract}")
     extra_files = []
     if a.browser:
         p = os.path.expanduser(cfg["browser_preamble"]) if cfg["browser_preamble"] else os.path.join(HERE, "browser_preflight.md")
@@ -427,12 +534,24 @@ def main():
                     f.write(g.read().rstrip("\n") + "\n\n")
             if approvals == "auto":
                 f.write(APPROVALS_NOTE + "\n\n")
-            f.write(user_prompt.rstrip("\n") + "\n")
+            f.write(user_prompt.rstrip("\r\n") + "\n\n")
+            with open(contract, encoding="utf-8") as g:
+                f.write(g.read())
 
-        rel_runs = os.path.relpath(runs_dir, root).replace("\\", "/")
-        excludes = [rel_runs.rstrip("/") + "/"] + list(cfg["exclude_from_changes"])
-        track = cfg["track_changes"]
-        before = snapshot(root, excludes) if track else {}
+        excludes = (".git/", *cfg["exclude_from_changes"])
+        rel_runs = project_path(os.path.realpath(runs_dir), root)
+        if not outside_root(rel_runs):
+            excludes += (rel_runs + "/",)
+        tracking = ("git" if in_git else "scan") if cfg["track_changes"] else "off"
+
+        def snapshot():
+            if tracking == "git":
+                return git_snapshot(root, excludes)
+            if tracking == "scan":
+                return scan_snapshot(root, excludes, int(cfg["max_scan_files"]))
+            return None
+
+        before = snapshot()
         head_before = git_head(root)
         start = utcnow()
         is_batch = IS_WIN and codex.lower().endswith((".cmd", ".bat"))
@@ -443,6 +562,7 @@ def main():
             version = "unknown"
 
         quote = "" if IS_WIN else '"'
+        last_path = os.path.join(run_dir, "last_message.md")
         cmd = [codex, "exec"] + (["resume"] if resume else []) + [
             "-m", model,
             "-c", f'model_reasoning_effort={quote}{a.effort}{quote}',
@@ -452,7 +572,7 @@ def main():
             "-c", f'service_tier={quote}{"priority" if fast else "default"}{quote}',
             "-c", f'forced_login_method={quote}{"api" if auth == "api" else "chatgpt"}{quote}',
             "-c", f"sandbox_workspace_write.network_access={'true' if a.network else 'false'}",
-            "--json", "-o", os.path.join(run_dir, "last_message.md"),
+            "--json", "-o", last_path,
         ]
         if not resume:
             cmd += ["-C", root]       # `codex exec resume` does not accept -C
@@ -476,9 +596,19 @@ def main():
                 rc = 130
 
         end = utcnow()
-        after = snapshot(root, excludes) if track else {}
+        after = snapshot() if before is not None else None
         head_after = git_head(root)
-        changed = sorted(p for p in set(before) | set(after) if before.get(p) != after.get(p)) if track else None
+        changed = None
+        if before is not None and after is not None:
+            changed = sorted(p for p in before.keys() | after.keys() if before.get(p) != after.get(p))
+        elif tracking != "off":
+            tracking = "failed"
+        text = ""
+        if os.path.isfile(last_path):
+            with open(last_path, encoding="utf-8", errors="replace") as f:
+                text = f.read()
+        report = parse_report(text, root)
+        unreported, missing = compare_files(root, changed, report["reported_files"], excludes, in_git)
         thread_id, tier, usage, browser = scan_events(os.path.join(run_dir, "events.jsonl"))
         meta = {
             "name": a.name, "run_dir": run_dir, "cwd": root,
@@ -503,6 +633,10 @@ def main():
             "git_head_before": head_before, "git_head_after": head_after,
             "git_head_changed": head_before != head_after,
             "changed_files": changed,
+            "change_tracking": tracking,
+            **report,
+            "unreported_changes": unreported,
+            "reported_not_detected": missing,
             "command": cmd_txt,
             "wrapper": "codex-worker/codex_task.py",
         }
@@ -517,13 +651,19 @@ def main():
     print(f"RUN_DIR: {run_dir}")
     print(f"EXIT_CODE: {rc}")
     print(f"SESSION_ID: {meta['session_id']}")
+    outcome = meta["outcome"]
+    raw = meta["outcome_raw"]
+    print("OUTCOME:", outcome or ("MISSING" if raw is None else f"INVALID ({raw})"))
+    if outcome == "blocked":
+        print("QUESTION:", meta["question"] or "")
+        print("OPTIONS:", json.dumps(meta["options"] or [], ensure_ascii=False))
+    for key in ("unreported_changes", "reported_not_detected"):
+        if meta[key]:
+            print(f"{key.upper()}: {json.dumps(meta[key], ensure_ascii=False)}")
     if meta["browser_evidence"]:
         print(f"BROWSER: {json.dumps(meta['browser_evidence'], ensure_ascii=False)}")
     print("----- LAST MESSAGE -----")
-    lm = os.path.join(run_dir, "last_message.md")
-    if os.path.isfile(lm) and os.path.getsize(lm):
-        with open(lm, encoding="utf-8", errors="replace") as f:
-            text = f.read()
+    if text:
         sys.stdout.write(text if text.endswith("\n") else text + "\n")
     else:
         print(f"(no last message; see {os.path.join(run_dir, 'stderr.log')})")

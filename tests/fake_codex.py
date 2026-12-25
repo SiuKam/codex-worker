@@ -5,6 +5,7 @@
 writes the -o last-message file, and, if the prompt contains WRITE_FILE=<name>,
 creates that file in the working directory so changed_files can be tested.
 FAKE_SLEEP (seconds) delays the run; FAKE_RC sets the exit code.
+FAKE_LAST sets the exact final message, including an empty one. FAKE_NO_LAST skips the file.
 The last message reports auth=api when CODEX_API_KEY is set (never the key itself).
 If the prompt carries the browser preflight, it emits one node_repl call and a preflight line.
 """
@@ -35,8 +36,12 @@ m = re.search(r"WRITE_FILE=(\S+)", prompt)
 if m:
     with open(m.group(1), "w", encoding="utf-8") as f:
         f.write("written by fake codex\n")
-with open(out, "w", encoding="utf-8") as f:
-    f.write("FAKE DONE\nargs=" + json.dumps(args) + "\n")
-    f.write("auth=" + ("api" if os.environ.get("CODEX_API_KEY") else "login") + "\n")
+if not os.environ.get("FAKE_NO_LAST"):
+    with open(out, "w", encoding="utf-8") as f:
+        if "FAKE_LAST" in os.environ:
+            f.write(os.environ["FAKE_LAST"])
+        else:
+            f.write("FAKE DONE\nargs=" + json.dumps(args) + "\n")
+            f.write("auth=" + ("api" if os.environ.get("CODEX_API_KEY") else "login") + "\n")
 print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 100, "output_tokens": 7}}), flush=True)
 sys.exit(int(os.environ.get("FAKE_RC", "0")))
